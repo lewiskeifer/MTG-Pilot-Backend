@@ -1,632 +1,384 @@
 package keifer.service;
 
-
 import com.google.common.collect.ImmutableMap;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonParser;
-import com.google.gson.JsonSyntaxException;
 import keifer.api.model.Card;
 import keifer.persistence.VersionRepository;
+import keifer.persistence.model.CardEntity;
 import keifer.persistence.model.VersionEntity;
 import keifer.service.model.CardCondition;
-import keifer.service.model.YAMLConfig;
-import lombok.*;
+import lombok.NonNull;
+import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.HttpClientErrorException;
-import org.springframework.web.client.ResourceAccessException;
-import org.springframework.web.client.RestClientException;
-import org.springframework.web.client.RestTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
+/**
+ * Prices and lookups from TCGCSV's daily copy of TCGplayer.
+ *
+ * Cards are priced by the product id in their image's address, never by name, so how a card is
+ * spelled has no bearing on whether it is priced.
+ */
 @Slf4j
 @Service
 public class TcgServiceImpl implements TcgService {
 
-    private YAMLConfig yamlConfig;
-    /*
-     * Read by the parallel streams that price a refresh and replaced by whichever of them first
-     * meets a refusal, so every thread has to see the new one rather than a cached field.
-     */
-    private volatile String token;
-    private VersionRepository versionRepository;
+    private static final String TIME_ZONE = "America/New_York";
 
-    private static final String tcgUrlPrefix = "https://api.tcgplayer.com";
+    // Prices are published once a day; this only needs to outlast a refresh
+    private static final Duration PRICES_KEPT = Duration.ofHours(6);
+    private static final Duration FAILURE_KEPT = Duration.ofMinutes(10);
 
-    /*
-     * A RestTemplate waits forever by default, so one hung connection held a whole refresh
-     * hostage. Shared, since a RestTemplate is thread safe and there is no reason to build one
-     * per call.
-     */
-    private static final int CONNECT_TIMEOUT_MS = 5_000;
-    private static final int READ_TIMEOUT_MS = 10_000;
-    private final RestTemplate restTemplate = buildRestTemplate();
+    private final TcgCsvClient tcgCsvClient;
+    private final VersionRepository versionRepository;
+
+    private final Map<Integer, GroupPrices> pricesByGroup = new ConcurrentHashMap<>();
+    private final Map<Integer, Instant> failedGroups = new ConcurrentHashMap<>();
 
     /*
-     * Once TCGplayer has refused us or not answered, every other call in the same refresh would
-     * only find the same thing out again, one round trip at a time and queued behind the
-     * synchronized token renewal. For this long after a failure, calls fail at once instead, so
-     * the refresh can fall back to stored prices straight away.
+     * Every product of every set. Needed where there is no set to go on: listing the sets a card
+     * was printed in, and sealed products, which are stored without one. A file per set makes it
+     * a couple of minutes' reading, so it is done in the background and kept.
      */
-    private static final Duration UNAVAILABLE_BACKOFF = Duration.ofMinutes(10);
-    private volatile Instant unavailableSince;
+    private final Map<Integer, List<CatalogueProduct>> catalogue = new ConcurrentHashMap<>();
+    private final Map<Long, Integer> groupIdsByProduct = new ConcurrentHashMap<>();
+    private volatile boolean catalogueReady;
+    private final AtomicBoolean catalogueLoading = new AtomicBoolean();
 
-    public TcgServiceImpl(@NonNull YAMLConfig yamlConfig, @NonNull VersionRepository versionRepository) {
-        this.yamlConfig = yamlConfig;
+    public TcgServiceImpl(@NonNull TcgCsvClient tcgCsvClient, @NonNull VersionRepository versionRepository) {
+        this.tcgCsvClient = tcgCsvClient;
         this.versionRepository = versionRepository;
-
-        /*
-         * Not fatal. An application that cannot get a token still serves every screen, and its
-         * refreshes still write snapshots from stored prices; calls that need TCGplayer try
-         * for a token again when they are made.
-         */
-        try {
-            getToken();
-        } catch (RuntimeException e) {
-            log.error("Starting without a TCGplayer token; calls to TCGplayer will try again for one.", e);
-        }
     }
 
-    /*
-     * Every call below goes through here, so a token that has gone stale between the 3 AM
-     * renewal and now costs one extra round trip instead of a day of failures. One retry only:
-     * if TCGplayer refuses a freshly minted token, the keys are wrong and trying again is just a
-     * way of being refused repeatedly.
-     */
-    private <T> ResponseEntity<T> getAuthorized(String url, Class<T> responseType) {
-
-        checkAvailable();
-
-        String tokenUsed = token;
-
-        // Startup is allowed to find no token at all, so the first call that needs one asks
-        if (tokenUsed == null) {
-            renewToken(null);
-            tokenUsed = token;
-        }
-
-        try {
-            return exchange(url, responseType, tokenUsed);
-        } catch (HttpClientErrorException e) {
-
-            if (!isAuthFailure(e)) {
-                throw e;
-            }
-
-            log.warn("TCGplayer refused a call with {}; renewing the token and trying once more",
-                    e.getStatusCode());
-
-            renewToken(tokenUsed);
-
-            try {
-                return exchange(url, responseType, token);
-            } catch (HttpClientErrorException retry) {
-                // Refused with a token minted a moment ago: the keys themselves are no good
-                if (isAuthFailure(retry)) {
-                    markUnavailable();
-                }
-                throw retry;
-            }
-        } catch (ResourceAccessException e) {
-            // Timed out or could not connect; the next call would wait just as long
-            markUnavailable();
-            throw e;
-        }
-    }
-
-    private void checkAvailable() {
-
-        Instant since = unavailableSince;
-
-        if (since != null && Instant.now().isBefore(since.plus(UNAVAILABLE_BACKOFF))) {
-            throw new TcgServiceException(HttpStatus.BAD_GATEWAY,
-                    "TCGplayer has been unavailable since " + since + "; not trying again until "
-                            + since.plus(UNAVAILABLE_BACKOFF) + ".");
-        }
-    }
-
-    private void markUnavailable() {
-        unavailableSince = Instant.now();
-    }
-
-    private static RestTemplate buildRestTemplate() {
-
-        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        requestFactory.setReadTimeout(READ_TIMEOUT_MS);
-
-        return new RestTemplate(requestFactory);
-    }
-
-    private <T> ResponseEntity<T> exchange(String url, Class<T> responseType, String bearerToken) {
-
-        HttpHeaders headers = new HttpHeaders();
-        headers.setBearerAuth(bearerToken);
-        HttpEntity<String> requestEntity = new HttpEntity<>("parameters", headers);
-
-        return restTemplate.exchange(url, HttpMethod.GET, requestEntity, responseType);
-    }
-
-    /*
-     * A refresh prices thousands of cards in parallel, so a stale token is met by many threads at
-     * once. Whichever arrives first renews it; the rest find their own token already replaced and
-     * take the new one, rather than each asking TCGplayer for one of their own.
-     */
-    private synchronized void renewToken(String tokenUsed) {
-
-        // Null where startup could not get one, which is the one case that must still try
-        if (token != null && !token.equals(tokenUsed)) {
-            log.debug("Token already renewed by another caller.");
-            return;
-        }
-
-        // Another caller may have just failed to renew while this one waited for the lock
-        checkAvailable();
-
-        getToken();
-    }
-
-    // Fires at 3 AM every day
-    @Scheduled(cron="0 0 3 * * *", zone="America/New_York")
-    private synchronized String getToken() {
-
-        String body = "grant_type=client_credentials&client_id=" + yamlConfig.getPublicKey()
-                + "&client_secret=" + yamlConfig.getPrivateKey();
-        String url = "https://api.tcgplayer.com/token";
-        HttpEntity<String> requestEntity = new HttpEntity<>(body);
-
-        try {
-
-            ResponseEntity<String> responseEntity =
-                    restTemplate.exchange(url, HttpMethod.POST, requestEntity, String.class);
-
-            this.token = readAccessToken(responseEntity.getBody());
-            unavailableSince = null;
-            log.info("TCGplayer token refreshed.");
-
-            return this.token;
-
-        } catch (TcgServiceException e) {
-            // An answer that carried no usable token
-            markUnavailable();
-            throw e;
-        } catch (RestClientException e) {
-
-            markUnavailable();
-
-            /*
-             * Worth shouting about: every price and every card lookup uses this token, so a
-             * failure here is the reason for a day of 401s everywhere else.
-             */
-            log.error("Could not get a TCGplayer token. Every price and card lookup will fail until this succeeds.", e);
-            throw new TcgServiceException(HttpStatus.BAD_GATEWAY, "Could not authenticate with TCGplayer.", e);
-        }
-    }
-
-    /*
-     * The token used to be cut out of the response by character offset - substring(17, 343) -
-     * which is correct only while access_token stays the first field and stays exactly 326
-     * characters long. Anything else yields a plausible looking string that TCGplayer then
-     * rejects on every later call, putting a 401 a very long way from its cause. Read the field.
-     *
-     * Static and package private so it can be tested on its own: the RestTemplate around it is
-     * built inline and cannot be stood in for, and this is the one piece of the auth path worth
-     * pinning down.
-     */
-    static String readAccessToken(String body) {
-
-        if (body == null || body.isEmpty()) {
-            throw new TcgServiceException(HttpStatus.BAD_GATEWAY, "TCGplayer returned an empty token response.");
-        }
-
-        String accessToken;
-
-        try {
-            JsonElement field = new JsonParser().parse(body).getAsJsonObject().get("access_token");
-            accessToken = field == null || field.isJsonNull() ? null : field.getAsString();
-        } catch (JsonSyntaxException | IllegalStateException e) {
-            throw new TcgServiceException(HttpStatus.BAD_GATEWAY,
-                    "Could not read TCGplayer's token response: " + summarize(body), e);
-        }
-
-        if (accessToken == null || accessToken.isEmpty()) {
-            // No token in there to leak, so the body is safe to quote back
-            throw new TcgServiceException(HttpStatus.BAD_GATEWAY,
-                    "TCGplayer's token response carried no access_token: " + summarize(body));
-        }
-
-        return accessToken;
-    }
-
-    /** Enough of a response to recognise it, without pasting a whole page into the log. */
-    private static String summarize(String body) {
-        return body.length() <= 120 ? body : body.substring(0, 120) + "...";
-    }
-
-    // TODO language support
-    @SneakyThrows
-    public Map<String, String> fetchProductConditionIdAndUrl(Card card) {
-
-        String url
-                = tcgUrlPrefix + "/v1.39.0/catalog/products?categoryId=1&productTypes=Cards&Limit=50&includeSkus=true&productName="
-                + card.getName();
-
-        try {
-            ResponseEntity<ProductConditionIdResponse> responseEntity =
-                    getAuthorized(url, ProductConditionIdResponse.class);
-
-            for (ProductConditionIdResult productConditionIdResult : responseEntity.getBody().getResults()) {
-
-                if (!Integer.valueOf(productConditionIdResult.getGroupId()).equals(card.getGroupId())) {
-                    continue;
-                }
-
-                for (Sku sku : productConditionIdResult.getSkus()) {
-
-                    String conditionId = mapConditionId(card);
-                    String printingId = mapPrintingId(card);
-                    if (conditionId.equals(sku.getConditionId()) && printingId.equals(sku.getPrintingId())) {
-                        return ImmutableMap.of("productConditionId", sku.getSkuId(), "image", productConditionIdResult.getImageUrl());
-                    }
-                }
-            }
-        }
-
-        catch (HttpClientErrorException e) {
-            throw lookupFailure(e, "card with name: " + card.getName() + " and set: " + card.getSet());
-        }
-
-        // Answered, but nothing in the catalogue matched this printing and condition
-        throw new TcgServiceException(HttpStatus.BAD_REQUEST,
-                "Failed to find card with name: " + card.getName() + " and set: " + card.getSet());
-    }
+    // ---- Prices ----
 
     @Override
-    @SneakyThrows
-    public List<String> fetchVersions(String cardName) {
+    public double fetchMarketPrice(CardEntity card) {
 
-        String url
-                = tcgUrlPrefix + "/v1.39.0/catalog/products?categoryId=1&productTypes=Cards&Limit=50&productName="
-                + cardName;
-
-        ResponseEntity<ProductConditionIdResponse> responseEntity;
-        try {
-            responseEntity = getAuthorized(url, ProductConditionIdResponse.class);
-        } catch (HttpClientErrorException e) {
-            throw lookupFailure(e, "card with name: " + cardName);
-        }
-
-        List<String> versions = new ArrayList<>();
-        for (ProductConditionIdResult productConditionIdResult : results(responseEntity, "card with name: " + cardName)) {
-
-            VersionEntity version = versionRepository.findTopByGroupId(Integer.valueOf(productConditionIdResult.groupId));
-
-            /*
-             * A set this server has never synced. Skipping it lists the printings we can name
-             * instead of failing the whole lookup on a null, which is what used to happen and
-             * surfaced as an unexplained 500.
-             */
-            if (version == null) {
-                log.warn("No synced set for groupId {}, leaving it out of the versions for {}",
-                        productConditionIdResult.groupId, cardName);
-                continue;
-            }
-
-            versions.add(version.getName());
-        }
-
-        return versions;
-    }
-
-    @Override
-    @SneakyThrows
-    public Map<String, String> fetchProductIdAndUrl(String name) {
-
-        String url
-                = tcgUrlPrefix + "/v1.39.0/catalog/products?categoryId=1&Limit=50&productName=" + name;
-
-        ResponseEntity<ProductConditionIdResponse> responseEntity;
-        try {
-            responseEntity = getAuthorized(url, ProductConditionIdResponse.class);
-        } catch (HttpClientErrorException e) {
-            throw lookupFailure(e, "product with name: " + name);
-        }
-
-        // An empty result list used to come back out of here as an index out of bounds, which
-        // reached the screen as a 500 with nothing in it about the name that was not found
-        ProductConditionIdResult productConditionIdResult =
-                results(responseEntity, "product with name: " + name).get(0);
-
-        return ImmutableMap.of("productId", productConditionIdResult.getProductId(), "url", productConditionIdResult.getImageUrl());
-    }
-
-    @Override
-    @SneakyThrows
-    public double fetchMarketPrice(String productConditionId, String description) {
-
-        if (productConditionId == null || productConditionId.equals("")) {
+        // Only near mint is published. A played card keeps the price it has rather than take this one
+        if (card.getCardCondition() != CardCondition.NEAR_MINT) {
             return 0;
         }
 
-        String url = tcgUrlPrefix + "/pricing/marketprices/" + productConditionId;
+        Long productId = CardProducts.productIdOf(card.getUrl());
 
-        ResponseEntity<MarketPriceResponse> responseEntity;
-        try {
-            responseEntity = getAuthorized(url, MarketPriceResponse.class);
-        }
-        catch (HttpClientErrorException e) {
-            /*
-             * An auth failure says nothing about this card - every call after it fails the same
-             * way. Returning 0 would price the whole collection at nothing, and a 0 is skipped
-             * further down, so the refresh would report success having quietly changed nothing
-             * and written a snapshot identical to yesterday's. Fail where it can be seen.
-             */
-            if (isAuthFailure(e)) {
-                throw lookupFailure(e, "price of " + description + " [productConditionId " + productConditionId + "]");
-            }
-
-            /*
-             * Names the card as well as the id. A 404 here means TCGplayer no longer knows this
-             * printing and condition, which is fixed by re-picking the set on that card - and
-             * nobody can do that from an id alone.
-             */
-            log.warn("TCGplayer answered {} for the price of {} [productConditionId {}]; leaving it unpriced",
-                    e.getStatusCode(), description, productConditionId);
+        if (productId == null || card.getGroupId() == null) {
+            log.warn("No product id to price {} by; leaving it unpriced", card.describe());
             return 0;
         }
 
-        MarketPriceResponse body = responseEntity.getBody();
-        List<MarketPriceResult> results = body == null ? null : body.getResults();
-
-        if (results == null) {
-            log.warn("TCGplayer returned no price results for {} [productConditionId {}]; leaving it unpriced",
-                    description, productConditionId);
-            return 0;
-        }
-
-        // TODO I believe this always returns list of size 1
-        for (MarketPriceResult marketPriceResult : results) {
-            return marketPriceResult.getPrice();
-        }
-
-        return 0;
+        return price(card.getGroupId(), productId, Boolean.TRUE.equals(card.getIsFoil()), card.describe());
     }
 
     @Override
-    @SneakyThrows
     public double fetchMarketPriceByProductId(String productId, String description) {
 
-        if (productId == null || productId.equals("")) {
+        if (productId == null || productId.isEmpty()) {
             return 0;
         }
 
-        String url = tcgUrlPrefix + "/pricing/product/" + productId;
-
-        ResponseEntity<ProductMarketPriceResponse> responseEntity;
+        Long id;
         try {
-            responseEntity = getAuthorized(url, ProductMarketPriceResponse.class);
-        }
-        catch (HttpClientErrorException e) {
-            // As above: a refusal is about us, not about this product
-            if (isAuthFailure(e)) {
-                throw lookupFailure(e, "price of " + description + " [productId " + productId + "]");
-            }
-
-            log.warn("TCGplayer answered {} for the price of {} [productId {}]; leaving it unpriced",
-                    e.getStatusCode(), description, productId);
+            id = Long.valueOf(productId);
+        } catch (NumberFormatException e) {
+            log.warn("{} has an unreadable productId, {}; leaving it unpriced", description, productId);
             return 0;
         }
 
-        ProductMarketPriceResponse body = responseEntity.getBody();
-        List<ProductMarketPriceResult> results = body == null ? null : body.getResults();
+        if (!groupIdsByProduct.containsKey(id) && !catalogueReady) {
+            loadCatalogueOnce();
+        }
 
-        if (results == null) {
-            log.warn("TCGplayer returned no price results for {} [productId {}]; leaving it unpriced",
-                    description, productId);
+        Integer groupId = groupIdsByProduct.get(id);
+
+        if (groupId == null) {
+            log.warn("The catalogue holds no product for {} [productId {}]; leaving it unpriced", description, productId);
             return 0;
         }
 
-        for (ProductMarketPriceResult marketPriceResult : results) {
-            if (marketPriceResult.getSubTypeName().equals("Normal") && marketPriceResult.getMarketPrice() != null) {
-                return marketPriceResult.getMarketPrice();
-            }
-        }
-
-        return 0;
+        return price(groupId, id, false, description);
     }
 
+    private double price(int groupId, long productId, boolean foil, String description) {
+
+        Double price = pricesOf(groupId).get(priceKey(productId, foil));
+
+        if (price == null) {
+            log.warn("No market price for {} [productId {}]; leaving it unpriced", description, productId);
+            return 0;
+        }
+
+        return price;
+    }
+
+    private Map<String, Double> pricesOf(int groupId) {
+
+        GroupPrices known = pricesByGroup.get(groupId);
+
+        if (known != null && Instant.now().isBefore(known.getReadAt().plus(PRICES_KEPT))) {
+            return known.getPrices();
+        }
+
+        // A set that has just failed is not asked for again on behalf of its every other card
+        Instant failedAt = failedGroups.get(groupId);
+
+        if (failedAt != null && Instant.now().isBefore(failedAt.plus(FAILURE_KEPT))) {
+            throw new TcgServiceException(HttpStatus.BAD_GATEWAY, "Prices for set " + groupId + " could not be read.");
+        }
+
+        Map<String, Double> prices = new HashMap<>();
+
+        try {
+            for (TcgCsvClient.Price price : tcgCsvClient.prices(groupId)) {
+                if (price.getMarketPrice() != null && price.getMarketPrice() > 0) {
+                    prices.put(priceKey(price.getProductId(), "Foil".equalsIgnoreCase(price.getSubTypeName())),
+                            price.getMarketPrice());
+                }
+            }
+        } catch (TcgServiceException e) {
+            log.error("Could not read prices for set {}", groupId, e);
+            failedGroups.put(groupId, Instant.now());
+            throw e;
+        }
+
+        failedGroups.remove(groupId);
+        pricesByGroup.put(groupId, new GroupPrices(Instant.now(), prices));
+
+        return prices;
+    }
+
+    private static String priceKey(long productId, boolean foil) {
+        return productId + (foil ? "F" : "N");
+    }
+
+    // ---- Lookups ----
+
+    @Override
+    public Map<String, String> fetchProductConditionIdAndUrl(Card card) {
+
+        boolean foil = Boolean.TRUE.equals(card.getIsFoil());
+        CardCondition condition = CardCondition.fromString(card.getCardCondition());
+
+        if (condition == null) {
+            throw new TcgServiceException(HttpStatus.BAD_REQUEST, "Unknown card condition: " + card.getCardCondition());
+        }
+
+        List<CatalogueProduct> matches = productsOf(card.getGroupId()).stream()
+                .filter(CatalogueProduct::isCard)
+                .filter(product -> CardProducts.matchRank(card.getName(), product.getName()) != CardProducts.NO_MATCH)
+                .sorted(Comparator.comparing(product -> CardProducts.matchRank(card.getName(), product.getName())))
+                .collect(Collectors.toList());
+
+        /*
+         * The best named that is known in this finish. An unpriced finish is indistinguishable
+         * from one never printed, so where none is priced the best named is taken.
+         */
+        CatalogueProduct match = matches.stream()
+                .filter(product -> pricesOf(card.getGroupId()).containsKey(priceKey(product.getProductId(), foil)))
+                .findFirst()
+                .orElse(matches.isEmpty() ? null : matches.get(0));
+
+        if (match == null) {
+            throw new TcgServiceException(HttpStatus.BAD_REQUEST,
+                    "Failed to find card with name: " + card.getName() + " and set: " + card.getSet());
+        }
+
+        return ImmutableMap.of(
+                "productConditionId", CardProducts.conditionId(match.getProductId(), condition, foil),
+                "image", CardProducts.imageUrl(match.getProductId()),
+                "name", match.getName());
+    }
+
+    @Override
+    public List<String> fetchVersions(String cardName) {
+
+        requireCatalogue();
+
+        Set<String> versions = new LinkedHashSet<>();
+
+        for (Map.Entry<Integer, List<CatalogueProduct>> set : catalogue.entrySet()) {
+
+            boolean printedHere = set.getValue().stream().anyMatch(product -> product.isCard()
+                    && CardProducts.matchRank(cardName, product.getName()) != CardProducts.NO_MATCH);
+
+            if (printedHere) {
+                /*
+                 * Every name the set has gone by. Sets get renamed, and the card screen looks for
+                 * the name already on the card: finding it missing, it selects another set.
+                 */
+                versionRepository.findAllByGroupId(set.getKey()).forEach(version -> versions.add(version.getName()));
+            }
+        }
+
+        if (versions.isEmpty()) {
+            throw new TcgServiceException(HttpStatus.BAD_REQUEST, "Failed to find card with name: " + cardName + ".");
+        }
+
+        return versions.stream().sorted().collect(Collectors.toList());
+    }
+
+    @Override
+    public Map<String, String> fetchProductIdAndUrl(String name) {
+
+        requireCatalogue();
+
+        String wanted = CardProducts.flatten(name);
+        List<String> words = new ArrayList<>();
+        for (String word : name.trim().split("\\s+")) {
+            if (!CardProducts.flatten(word).isEmpty()) {
+                words.add(CardProducts.flatten(word));
+            }
+        }
+
+        // The exact name, or else the shortest name with every word asked for in it
+        CatalogueProduct match = words.isEmpty() ? null : catalogue.values().stream()
+                .flatMap(List::stream)
+                .filter(product -> !product.isCard())
+                .filter(product -> {
+                    String productName = CardProducts.flatten(product.getName());
+                    return words.stream().allMatch(productName::contains);
+                })
+                .min(Comparator
+                        .comparing((CatalogueProduct product) -> !wanted.equals(CardProducts.flatten(product.getName())))
+                        .thenComparing(product -> product.getName().length())
+                        .thenComparing(CatalogueProduct::getProductId))
+                .orElse(null);
+
+        if (match == null) {
+            throw new TcgServiceException(HttpStatus.BAD_REQUEST, "Failed to find product with name: " + name + ".");
+        }
+
+        log.info("Taking {} [productId {}] for the sealed product {}", match.getName(), match.getProductId(), name);
+
+        return ImmutableMap.of("productId", String.valueOf(match.getProductId()),
+                "url", CardProducts.imageUrl(match.getProductId()));
+    }
+
+    // ---- Catalogue ----
+
     // Fires at 8 AM every day
-    @Scheduled(cron="0 0 8 * * *", zone="America/New_York")
+    @Scheduled(cron = "0 0 8 * * *", zone = TIME_ZONE)
     @Override
     public void syncVersions() {
 
-        for (int i = 0; i < 5; ++i) {
-
-            int offset = i * 100;
-            String url = tcgUrlPrefix + "/v1.39.0/catalog/categories/1/groups?Limit=100" + "&offset=" + offset;
-
-            ResponseEntity<GroupResponse> responseEntity = getAuthorized(url, GroupResponse.class);
-
-            for (GroupResult groupResult : responseEntity.getBody().getResults()) {
-                if (versionRepository.findTopByName(groupResult.getName()) == null) {
-                    versionRepository.save(VersionEntity.builder()
-                            .groupId(Integer.valueOf(groupResult.getGroupId()))
-                            .name(groupResult.getName())
-                            .abbreviation(groupResult.getAbbreviation() != null ? groupResult.getAbbreviation() : "")
-                            .build());
-                }
+        for (TcgCsvClient.Group group : tcgCsvClient.groups()) {
+            if (versionRepository.findTopByName(group.getName()) == null) {
+                versionRepository.save(VersionEntity.builder()
+                        .groupId(group.getGroupId())
+                        .name(group.getName())
+                        .abbreviation(group.getAbbreviation() != null ? group.getAbbreviation() : "")
+                        .build());
             }
         }
     }
 
-    /*
-     * TCGplayer refusing our credentials and TCGplayer not holding a card arrive here looking
-     * alike, and have to be told apart: the first is true of every call being made and wants
-     * fixing at the token, the second is true of one card and wants fixing at the card. The
-     * original exception is always chained on, so the status behind the message survives.
-     */
-    private TcgServiceException lookupFailure(HttpClientErrorException e, String what) {
+    @EventListener(ApplicationReadyEvent.class)
+    public void loadCatalogueInBackground() {
 
-        if (isAuthFailure(e)) {
-
-            log.error("TCGplayer rejected the request for {} with {}. The token is stale or the API keys are wrong.",
-                    what, e.getStatusCode(), e);
-
-            return new TcgServiceException(HttpStatus.BAD_GATEWAY,
-                    "TCGplayer rejected our credentials (" + e.getRawStatusCode() + " " + e.getStatusText()
-                            + "). Nothing can be looked up or priced until the API token is renewed.", e);
+        if (!catalogueLoading.compareAndSet(false, true)) {
+            return;
         }
 
-        log.warn("TCGplayer answered {} for {}", e.getStatusCode(), what, e);
+        Thread thread = new Thread(() -> {
+            try {
+                loadCatalogueOnce();
+            } catch (RuntimeException e) {
+                log.error("Could not load the catalogue; the next lookup that needs it will try again", e);
+            } finally {
+                catalogueLoading.set(false);
+            }
+        }, "catalogue-load");
 
-        return new TcgServiceException(HttpStatus.BAD_REQUEST,
-                "Failed to find " + what + " (TCGplayer answered " + e.getRawStatusCode() + ").", e);
+        thread.setDaemon(true);
+        thread.start();
     }
 
-    /*
-     * A 200 carrying nothing usable is still a failure, and one that used to surface as a null
-     * pointer or an index out of bounds - neither of which says which card was being looked up.
-     */
-    private List<ProductConditionIdResult> results(ResponseEntity<ProductConditionIdResponse> responseEntity,
-                                                   String what) {
+    private synchronized void loadCatalogueOnce() {
+        if (!catalogueReady) {
+            loadCatalogue();
+        }
+    }
 
-        ProductConditionIdResponse body = responseEntity.getBody();
-        List<ProductConditionIdResult> results = body == null ? null : body.getResults();
+    // Fires at 5 PM every day, after the day's files are published
+    @Scheduled(cron = "0 0 17 * * *", zone = TIME_ZONE)
+    public synchronized void loadCatalogue() {
 
-        if (results == null || results.isEmpty()) {
-            log.warn("TCGplayer returned no results for {}", what);
-            throw new TcgServiceException(HttpStatus.BAD_REQUEST, "Failed to find " + what + ".");
+        long start = System.currentTimeMillis();
+        List<TcgCsvClient.Group> groups = tcgCsvClient.groups();
+        int failed = 0;
+
+        for (TcgCsvClient.Group group : groups) {
+            try {
+                readProducts(group.getGroupId());
+            } catch (TcgServiceException e) {
+                // Whatever was read of it before still stands
+                ++failed;
+                log.warn("Could not read the products of {}: {}", group.getName(), e.getMessage());
+            }
         }
 
-        return results;
+        // The odd set missing is no reason to refuse every lookup; most of them missing is
+        if (!groups.isEmpty() && failed * 20 <= groups.size()) {
+            catalogueReady = true;
+        }
+
+        log.info("Read the catalogue: {} products in {} sets, {} sets failed, in {} ms",
+                groupIdsByProduct.size(), groups.size(), failed, System.currentTimeMillis() - start);
     }
 
-    /** True where TCGplayer is turning us away rather than answering about a card. */
-    private boolean isAuthFailure(HttpClientErrorException e) {
-        return e.getStatusCode() == HttpStatus.UNAUTHORIZED || e.getStatusCode() == HttpStatus.FORBIDDEN;
+    private List<CatalogueProduct> productsOf(int groupId) {
+        List<CatalogueProduct> known = catalogue.get(groupId);
+        return known != null && !known.isEmpty() ? known : readProducts(groupId);
     }
 
-    private String mapConditionId(Card card) {
-        String cardCondition = card.getCardCondition();
-        if (cardCondition.equals(CardCondition.NEAR_MINT.toString())) return "1";
-        if (cardCondition.equals(CardCondition.LIGHT_PLAY.toString())) return "2";
-        if (cardCondition.equals(CardCondition.MODERATE_PLAY.toString())) return "3";
-        if (cardCondition.equals(CardCondition.HEAVY_PLAY.toString())) return "4";
-        return "5";
+    private List<CatalogueProduct> readProducts(int groupId) {
+
+        List<CatalogueProduct> products = tcgCsvClient.products(groupId).stream()
+                .filter(product -> product.getProductId() != null && product.getName() != null)
+                .map(product -> new CatalogueProduct(product.getProductId(), product.getName(), product.isCard()))
+                .collect(Collectors.toList());
+
+        catalogue.put(groupId, products);
+        products.forEach(product -> groupIdsByProduct.put(product.getProductId(), groupId));
+
+        return products;
     }
 
-    private String mapPrintingId(Card card) {
-        return card.getIsFoil() ? "2" : "1";
+    private void requireCatalogue() {
+        if (!catalogueReady) {
+            loadCatalogueInBackground();
+            throw new TcgServiceException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "The card catalogue is still loading. Try again in a few minutes.");
+        }
     }
 
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class ProductConditionIdResponse {
-        private String totalItems;
-        private String success;
-        private List<String> errors;
-        private List<ProductConditionIdResult> results;
-    }
-
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class ProductConditionIdResult {
-        private String productId;
+    /** As much of a product as is worth keeping a hundred thousand of. */
+    @Value
+    private static class CatalogueProduct {
+        private long productId;
         private String name;
-        private String cleanName;
-        private String imageUrl;
-        private String categoryId;
-        private String groupId;
-        private String url;
-        private String modifiedOn;
-        private List<Sku> skus;
+        private boolean card;
     }
 
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class Sku {
-        private String skuId;
-        private String productId;
-        private String languageId;
-        private String printingId;
-        private String conditionId;
+    @Value
+    private static class GroupPrices {
+        private Instant readAt;
+        private Map<String, Double> prices;
     }
 
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class MarketPriceResponse {
-        private Boolean success;
-        private List<String> errors;
-        private List<MarketPriceResult> results;
-    }
-
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class MarketPriceResult {
-        private String productConditionId;
-        private Double price;
-        private Double lowestRange;
-        private Double highestRange;
-    }
-
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class ProductMarketPriceResponse {
-        private Boolean success;
-        private List<String> errors;
-        private List<ProductMarketPriceResult> results;
-    }
-
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class ProductMarketPriceResult {
-        private String productId;
-        private Double lowPrice;
-        private Double midPrice;
-        private Double highPrice;
-        private Double marketPrice;
-        private Double directLowPrice;
-        private String subTypeName;
-    }
-
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class GroupResponse {
-        private String totalItems;
-        private String success;
-        private List<String> errors;
-        private List<GroupResult> results;
-    }
-
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    private static class GroupResult {
-        private String groupId;
-        private String name;
-        private String abbreviation;
-        private String supplemental;
-        private String publishedOn;
-        private String modifiedOn;
-    }
 }

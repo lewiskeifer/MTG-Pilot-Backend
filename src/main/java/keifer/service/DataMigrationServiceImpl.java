@@ -219,7 +219,7 @@ public class DataMigrationServiceImpl implements DataMigrationService {
                 cardEntity.setProductConditionId(returnData.get("productConditionId"));
                 cardEntity.setUrl(returnData.get("image"));
                 cardEntity.setMarketPrice(
-                        tcgService.fetchMarketPrice(cardEntity.getProductConditionId(), cardEntity.describe()));
+                        tcgService.fetchMarketPrice(cardEntity));
 
                 aggregatePurchasePrice += cardEntity.getPurchasePrice();
                 aggregateValue += (cardEntity.getMarketPrice() * cardEntity.getQuantity());
@@ -260,6 +260,12 @@ public class DataMigrationServiceImpl implements DataMigrationService {
 
         List<CardEntity> cardEntities = cardRepository.findAll();
         for (CardEntity cardEntity : cardEntities) {
+
+            // Price history is filed under this id, so one already there is never replaced
+            if (cardEntity.getProductConditionId() != null) {
+                continue;
+            }
+
             Map<String, String> results = tcgService.fetchProductConditionIdAndUrl(cardConverter.convert(cardEntity));
             cardEntity.setProductConditionId(results.get("productConditionId"));
             cardRepository.save(cardEntity);

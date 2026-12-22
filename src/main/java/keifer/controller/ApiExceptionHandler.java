@@ -19,8 +19,8 @@ import java.util.Map;
  * One place where the exceptions this application raises are logged and answered.
  *
  * Before this, everything the services threw arrived at the browser as an unexplained 500 - a
- * card the catalogue does not hold, a password that does not match and TCGplayer refusing our
- * token were indistinguishable from each other and from a genuine bug. Each is now logged with
+ * card the catalogue does not hold, a password that does not match and TCGCSV being
+ * unreachable were indistinguishable from each other and from a genuine bug. Each is now logged with
  * the request that caused it, at a level that matches whose problem it is, and answered with a
  * status that says which kind of failure it was.
  *
@@ -32,7 +32,7 @@ import java.util.Map;
 @RestControllerAdvice
 public class ApiExceptionHandler {
 
-    /** TCGplayer could not answer. The message names which of the two ways it failed. */
+    /** A price or a card could not be looked up. The message says which, and the status whose fault it is. */
     @ExceptionHandler(TcgServiceException.class)
     public ResponseEntity<Map<String, Object>> onTcgFailure(TcgServiceException e, HttpServletRequest request) {
 
