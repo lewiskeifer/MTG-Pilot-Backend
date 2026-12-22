@@ -274,6 +274,22 @@ public class SealedServiceImplTest {
     }
 
     @Test
+    public void changingAProductsQuantityKeepsItTheSameProduct() {
+
+        SealedEntity held = product(1L, "p-1", 100.0, 1, 90.0);
+        when(sealedCollectionRepository.findOneByUserEntityIdAndId(USER_ID, 5L)).thenReturn(collection(5L, "Boxes", held));
+
+        sealedService.saveSealed(USER_ID, 5L,
+                Sealed.builder().id(1L).name(held.getName()).quantity(3).purchasePrice(300.0).build());
+
+        verify(tcgService, never()).fetchProductIdAndUrl(anyString());
+        ArgumentCaptor<SealedEntity> saved = ArgumentCaptor.forClass(SealedEntity.class);
+        verify(sealedRepository).save(saved.capture());
+        assertThat(saved.getValue().getProductId()).isEqualTo("p-1");
+        assertThat(saved.getValue().getMarketPrice()).isEqualTo(90.0);
+    }
+
+    @Test
     public void refusesANewCollectionForAUserWhoDoesNotExist() {
 
         when(userRepository.findOneById(USER_ID)).thenReturn(null);

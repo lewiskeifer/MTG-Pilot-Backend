@@ -1,6 +1,6 @@
 # MTG Pilot — Backend
 
-REST API for tracking Magic: The Gathering decks and sealed collections. Pulls live market prices from the TCG Player API and records daily value snapshots for trend tracking.
+REST API for tracking Magic: The Gathering decks and sealed collections. Pulls market prices from [TCGCSV](https://tcgcsv.com), a free daily copy of TCGplayer's catalogue, and records daily value snapshots for trend tracking.
 
 ## Tech Stack
 
@@ -17,7 +17,6 @@ REST API for tracking Magic: The Gathering decks and sealed collections. Pulls l
 
 - Java 8+
 - MySQL database
-- TCG Player API credentials (public/private key)
 - PKCS12 SSL certificate (for HTTPS)
 
 ## Configuration
@@ -27,8 +26,6 @@ The app reads from two config files under `src/main/resources/`.
 ### `application.yml`
 
 ```yaml
-publicKey: YOUR_TCG_PUBLIC_KEY
-privateKey: YOUR_TCG_PRIVATE_KEY
 secretKey: YOUR_JWT_SECRET_KEY
 
 server:
@@ -105,7 +102,9 @@ PUT    /manager/users/{userId}/decks/{deckId}/cards/{cardId}    →  Card
 DELETE /manager/users/{userId}/decks/{deckId}/cards/{cardId}
 ```
 
-Creating a card (`Card.id == null`) fetches the current market price and product image URL from TCG Player automatically.
+Creating a card (`Card.id == null`) finds the card on TCGCSV by name and set, ignoring punctuation, and fetches its market price and product image URL.
+
+Only near mint prices are published. Played cards keep the last price they had.
 
 ---
 
@@ -126,7 +125,7 @@ Pass `deckId = 0` to `/refresh` to refresh all decks for the user at once.
 GET /manager/users/sets                  →  String[] (all set names)
 GET /manager/users/sets/{cardName}       →  String[] (sets containing that card)
 GET /manager/users/set/{groupId}         →  String   (set name for groupId)
-GET /manager/users/sets/sync             (re-syncs set list from TCG Player)
+GET /manager/users/sets/sync             (re-syncs set list from TCGCSV)
 ```
 
 ---
@@ -152,10 +151,10 @@ PUT    /sealed/{userId}/collection/{sealedId}/ordering         body: Integer  �
 
 | Time (ET) | Job | Description |
 |---|---|---|
-| 3:00 AM | Token refresh | Fetches a new OAuth token from TCG Player |
 | 4:00 AM | Deck refresh | Updates market prices for all decks, writes daily snapshots |
-| 8:00 AM | Set sync | Syncs MTG set/edition list from TCG Player |
+| 8:00 AM | Set sync | Syncs MTG set/edition list from TCGCSV |
 | 8:00 AM | Sealed refresh | Updates market prices for all sealed collections, writes daily snapshots |
+| 5:00 PM | Catalogue load | Reads every set's product list; also runs at startup, taking a couple of minutes |
 
 ---
 
@@ -171,5 +170,5 @@ src/main/java/keifer/
 ├── persistence/
 │   ├── model/          # JPA entities
 │   └── *Repository.java
-└── service/            # Business logic + TCG Player API integration
+└── service/            # Business logic + TCGCSV integration
 ```

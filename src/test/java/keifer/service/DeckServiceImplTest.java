@@ -40,7 +40,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -203,11 +203,11 @@ public class DeckServiceImplTest {
         DeckEntity elves = deck(10L, "Elves", inElves);
         DeckEntity goblins = deck(11L, "Goblins", inGoblins);
         when(deckRepository.findByUserEntityIdOrderBySortOrderAsc(USER_ID)).thenReturn(Arrays.asList(elves, goblins));
-        when(tcgService.fetchMarketPrice(eq("sku-1"), anyString())).thenReturn(4.0);
+        when(tcgService.fetchMarketPrice(sku("sku-1"))).thenReturn(4.0);
 
         deckService.createDeckSnapshot(USER_ID, 0L);
 
-        verify(tcgService, times(1)).fetchMarketPrice(eq("sku-1"), anyString());
+        verify(tcgService, times(1)).fetchMarketPrice(sku("sku-1"));
         assertThat(inElves.getMarketPrice()).isEqualTo(4.0);
         assertThat(inGoblins.getMarketPrice()).isEqualTo(4.0);
         assertThat(recordedPrices()).containsExactly(entry("sku-1", 4.0));
@@ -218,8 +218,8 @@ public class DeckServiceImplTest {
 
         DeckEntity elves = deck(10L, "Elves", cardEntity("sku-1", 1.0, 2, 3.0), cardEntity("sku-2", 5.0, 1, 4.0));
         when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
-        when(tcgService.fetchMarketPrice(eq("sku-1"), anyString())).thenReturn(2.0);
-        when(tcgService.fetchMarketPrice(eq("sku-2"), anyString())).thenReturn(6.0);
+        when(tcgService.fetchMarketPrice(sku("sku-1"))).thenReturn(2.0);
+        when(tcgService.fetchMarketPrice(sku("sku-2"))).thenReturn(6.0);
 
         deckService.createDeckSnapshot(USER_ID, 10L);
 
@@ -237,7 +237,7 @@ public class DeckServiceImplTest {
         CardEntity unpriced = cardEntity("sku-1", 1.0, 1, 3.0);
         DeckEntity elves = deck(10L, "Elves", unpriced);
         when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
-        when(tcgService.fetchMarketPrice(eq("sku-1"), anyString())).thenReturn(0.0);
+        when(tcgService.fetchMarketPrice(sku("sku-1"))).thenReturn(0.0);
 
         deckService.createDeckSnapshot(USER_ID, 10L);
 
@@ -251,7 +251,7 @@ public class DeckServiceImplTest {
 
         DeckEntity elves = deck(10L, "Elves", cardEntity("sku-1", 1.0, 2, 3.0));
         when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
-        when(tcgService.fetchMarketPrice(anyString(), anyString()))
+        when(tcgService.fetchMarketPrice(any()))
                 .thenThrow(new TcgServiceException(org.springframework.http.HttpStatus.BAD_GATEWAY, "refused"));
 
         deckService.createDeckSnapshot(USER_ID, 10L);
@@ -270,7 +270,7 @@ public class DeckServiceImplTest {
                 .value(3.0).purchasePrice(1.0).timestamp(LocalDateTime.now(ZONE_ID)).deckEntity(elves).build();
         elves.getDeckSnapshotEntities().add(earlier);
         when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
-        when(tcgService.fetchMarketPrice(eq("sku-1"), anyString())).thenReturn(5.0);
+        when(tcgService.fetchMarketPrice(sku("sku-1"))).thenReturn(5.0);
 
         deckService.createDeckSnapshot(USER_ID, 10L);
 
@@ -285,7 +285,7 @@ public class DeckServiceImplTest {
         elves.getDeckSnapshotEntities().add(DeckSnapshotEntity.builder()
                 .value(3.0).purchasePrice(1.0).timestamp(LocalDateTime.now(ZONE_ID).minusDays(1)).deckEntity(elves).build());
         when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
-        when(tcgService.fetchMarketPrice(eq("sku-1"), anyString())).thenReturn(5.0);
+        when(tcgService.fetchMarketPrice(sku("sku-1"))).thenReturn(5.0);
 
         deckService.createDeckSnapshot(USER_ID, 10L);
 
@@ -298,7 +298,7 @@ public class DeckServiceImplTest {
         DeckEntity elves = deck(10L, "Elves", cardEntity("sku-1", 1.0, 1, 3.0));
         DeckEntity someoneElses = deck(20L, "Burn", cardEntity("sku-2", 1.0, 1, 2.0));
         when(deckRepository.findAll()).thenReturn(Arrays.asList(elves, someoneElses));
-        when(tcgService.fetchMarketPrice(anyString(), anyString())).thenReturn(1.0);
+        when(tcgService.fetchMarketPrice(any())).thenReturn(1.0);
 
         deckService.refreshAllDecks();
 
@@ -325,7 +325,7 @@ public class DeckServiceImplTest {
         when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
         when(versionRepository.findTopByName("Lorwyn")).thenReturn(VersionEntity.builder().groupId(77).name("Lorwyn").build());
         when(tcgService.fetchProductConditionIdAndUrl(any())).thenReturn(sku("sku-9", "img"));
-        when(tcgService.fetchMarketPrice(eq("sku-9"), anyString())).thenReturn(2.5);
+        when(tcgService.fetchMarketPrice(sku("sku-9"))).thenReturn(2.5);
 
         deckService.saveCard(USER_ID, 10L, newCard("llanowar elves"));
 
@@ -355,6 +355,94 @@ public class DeckServiceImplTest {
         verify(cardRepository).save(saved.capture());
         assertThat(saved.getValue().getId()).isEqualTo(42L);
         assertThat(elves.getCardEntities()).isEmpty();
+    }
+
+    @Test
+    public void refreshLosesOnlyTheSetThatCouldNotBeRead() {
+
+        CardEntity unreadable = cardEntity("sku-1", 1.0, 1, 3.0);
+        CardEntity readable = cardEntity("sku-2", 1.0, 1, 2.0);
+        DeckEntity elves = deck(10L, "Elves", unreadable, readable);
+        when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
+        when(tcgService.fetchMarketPrice(any())).thenAnswer(invocation -> {
+            if (invocation.getArgument(0) == unreadable) {
+                throw new TcgServiceException(org.springframework.http.HttpStatus.BAD_GATEWAY, "down");
+            }
+            return 9.0;
+        });
+
+        deckService.createDeckSnapshot(USER_ID, 10L);
+
+        assertThat(readable.getMarketPrice()).isEqualTo(9.0);
+        assertThat(unreadable.getMarketPrice()).isEqualTo(3.0);
+        assertThat(recordedPrices()).containsOnly(entry("sku-1", 3.0), entry("sku-2", 9.0));
+    }
+
+    // Looking it up again could land on another printing, and would lose its price and its history
+    @Test
+    public void changingAPlayedCardsQuantityKeepsItsIdentityAndPrice() {
+
+        CardEntity held = cardEntity("sku-1", 1.0, 1, 7.0);
+        held.setId(42L);
+        held.setName("Llanowar Elves");
+        held.setGroupId(77);
+        held.setUrl("img");
+        held.setCardCondition(CardCondition.LIGHT_PLAY);
+        when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(deck(10L, "Elves", held));
+        when(versionRepository.findTopByName("Lorwyn")).thenReturn(VersionEntity.builder().groupId(77).name("Lorwyn").build());
+
+        Card edited = newCard("Llanowar Elves");
+        edited.setId(42L);
+        edited.setQuantity(4);
+        deckService.saveCard(USER_ID, 10L, edited);
+
+        verify(tcgService, never()).fetchProductConditionIdAndUrl(any());
+        CardEntity saved = savedCard();
+        assertThat(saved.getQuantity()).isEqualTo(4);
+        assertThat(saved.getProductConditionId()).isEqualTo("sku-1");
+        assertThat(saved.getUrl()).isEqualTo("img");
+        assertThat(saved.getMarketPrice()).isEqualTo(7.0);
+    }
+
+    @Test
+    public void aNewCopySharesTheIdAndHistoryOfOneAlreadyHeld() {
+
+        DeckEntity elves = deck(10L, "Elves");
+        when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
+        when(versionRepository.findTopByName("Lorwyn")).thenReturn(VersionEntity.builder().groupId(77).name("Lorwyn").build());
+        when(tcgService.fetchProductConditionIdAndUrl(any())).thenReturn(sku("9:LIGHT_PLAY", "img"));
+        when(cardRepository.findTopByUrlAndCardConditionAndIsFoilOrderByIdAsc("img", CardCondition.LIGHT_PLAY, false))
+                .thenReturn(cardEntity("sku-1", 1.0, 1, 7.0));
+
+        deckService.saveCard(USER_ID, 10L, newCard("llanowar elves"));
+
+        assertThat(elves.getCardEntities().get(0).getProductConditionId()).isEqualTo("sku-1");
+        assertThat(elves.getCardEntities().get(0).getMarketPrice()).isEqualTo(7.0);
+    }
+
+    @Test
+    public void savesTheCatalogueNameRatherThanTheOneTyped() {
+
+        DeckEntity elves = deck(10L, "Elves");
+        when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(elves);
+        when(versionRepository.findTopByName("Lorwyn")).thenReturn(VersionEntity.builder().groupId(77).name("Lorwyn").build());
+        Map<String, String> found = sku("9:LIGHT_PLAY", "img");
+        found.put("name", "Omnath, Locus of Mana");
+        when(tcgService.fetchProductConditionIdAndUrl(any())).thenReturn(found);
+
+        deckService.saveCard(USER_ID, 10L, newCard("omnath locus of mana"));
+
+        assertThat(elves.getCardEntities().get(0).getName()).isEqualTo("Omnath, Locus of Mana");
+    }
+
+    @Test
+    public void syncsTheSetsForOneNotOnTheListAndRefusesOneThatDoesNotExist() {
+
+        when(deckRepository.findOneByUserEntityIdAndId(USER_ID, 10L)).thenReturn(deck(10L, "Elves"));
+
+        assertThatThrownBy(() -> deckService.saveCard(USER_ID, 10L, newCard("Llanowar Elves")))
+                .isInstanceOf(TcgServiceException.class);
+        verify(tcgService).syncVersions();
     }
 
     // ---- Saving decks and their order ----
@@ -484,6 +572,12 @@ public class DeckServiceImplTest {
 
     // ---- Helpers ----
 
+    private CardEntity savedCard() {
+        ArgumentCaptor<CardEntity> saved = ArgumentCaptor.forClass(CardEntity.class);
+        verify(cardRepository).save(saved.capture());
+        return saved.getValue();
+    }
+
     private DeckEntity savedDeck() {
         ArgumentCaptor<DeckEntity> saved = ArgumentCaptor.forClass(DeckEntity.class);
         verify(deckRepository).save(saved.capture());
@@ -495,6 +589,10 @@ public class DeckServiceImplTest {
         ArgumentCaptor<Map<String, Double>> captor = ArgumentCaptor.forClass(Map.class);
         verify(priceHistoryService).record(eq(PriceKind.CARD), captor.capture());
         return captor.getValue();
+    }
+
+    private static CardEntity sku(String productConditionId) {
+        return argThat(card -> card != null && productConditionId.equals(card.getProductConditionId()));
     }
 
     private static DeckEntity deck(Long id, String name, CardEntity... cards) {

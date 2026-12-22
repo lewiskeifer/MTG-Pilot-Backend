@@ -141,8 +141,27 @@ public class SealedServiceImpl implements SealedService {
 
         SealedCollectionEntity sealedCollectionEntity = fetchSealedCollectionEntity(userId, deckId);
 
-        Map<String, String> results = tcgService.fetchProductIdAndUrl(sealed.getName());
+        SealedEntity held = sealed.getId() == null ? null : sealedCollectionEntity.getSealedEntities().stream()
+                .filter(sealedEntity -> sealed.getId().equals(sealedEntity.getId()))
+                .findFirst()
+                .orElse(null);
+
+        // Under the same name it is the same product; searching again could land on another
+        boolean sameProduct = held != null && held.getProductId() != null
+                && held.getName().equalsIgnoreCase(sealed.getName());
+
+        Map<String, String> results = new HashMap<>();
+        if (sameProduct) {
+            results.put("productId", held.getProductId());
+            results.put("url", held.getUrl());
+        } else {
+            results.putAll(tcgService.fetchProductIdAndUrl(sealed.getName()));
+        }
+
         double marketPrice = tcgService.fetchMarketPriceByProductId(results.get("productId"), sealed.getName());
+        if (marketPrice == 0.0 && sameProduct && held.getMarketPrice() != null) {
+            marketPrice = held.getMarketPrice();
+        }
 
         SealedEntity sealedEntity = SealedEntity.builder()
                 .name(sealed.getName())
@@ -233,14 +252,7 @@ public class SealedServiceImpl implements SealedService {
      */
     private void updateMarketPrices(List<SealedCollectionEntity> sealedCollectionEntities) {
 
-        Map<String, Double> marketPrices;
-        try {
-            marketPrices = fetchMarketPrices(sealedCollectionEntities);
-        } catch (RuntimeException e) {
-            // As with decks: carry stored prices forward so today still gets a snapshot
-            log.error("Could not fetch sealed prices from TCGplayer; carrying stored prices forward", e);
-            marketPrices = storedMarketPrices(sealedCollectionEntities);
-        }
+        Map<String, Double> marketPrices = fetchMarketPrices(sealedCollectionEntities);
 
         // Today's reading for every product touched, so one box can be measured over a window
         priceHistoryService.record(PriceKind.SEALED, marketPrices);
@@ -250,37 +262,30 @@ public class SealedServiceImpl implements SealedService {
         }
     }
 
+    // As with decks: a product whose set cannot be read carries its stored price forward
     private Map<String, Double> fetchMarketPrices(List<SealedCollectionEntity> sealedCollectionEntities) {
 
-        // One entry per product, against its name: deduplicated as before, but a product that
-        // fails to price is named in the log rather than left as a bare id
-        Map<String, String> byProductId = new HashMap<>();
+        Map<String, Double> marketPrices = new HashMap<>();
+
         for (SealedCollectionEntity sealedCollectionEntity : sealedCollectionEntities) {
             for (SealedEntity sealedEntity : sealedCollectionEntity.getSealedEntities()) {
-                if (sealedEntity.getProductId() != null) {
-                    byProductId.putIfAbsent(sealedEntity.getProductId(), sealedEntity.getName());
+
+                String id = sealedEntity.getProductId();
+
+                if (id == null || marketPrices.containsKey(id)) {
+                    continue;
+                }
+
+                try {
+                    marketPrices.put(id, tcgService.fetchMarketPriceByProductId(id, sealedEntity.getName()));
+                } catch (TcgServiceException e) {
+                    log.error("Could not price {}; carrying its stored price forward", sealedEntity.getName(), e);
+                    marketPrices.put(id, sealedEntity.getMarketPrice() == null ? 0.0 : sealedEntity.getMarketPrice());
                 }
             }
         }
 
-        return byProductId.entrySet().parallelStream()
-                .collect(Collectors.toConcurrentMap(Map.Entry::getKey,
-                        entry -> tcgService.fetchMarketPriceByProductId(entry.getKey(), entry.getValue())));
-    }
-
-    /** The price already held against each product, for when TCGplayer cannot be asked. */
-    private Map<String, Double> storedMarketPrices(List<SealedCollectionEntity> sealedCollectionEntities) {
-
-        Map<String, Double> byProductId = new HashMap<>();
-        for (SealedCollectionEntity sealedCollectionEntity : sealedCollectionEntities) {
-            for (SealedEntity sealedEntity : sealedCollectionEntity.getSealedEntities()) {
-                if (sealedEntity.getProductId() != null && sealedEntity.getMarketPrice() != null) {
-                    byProductId.putIfAbsent(sealedEntity.getProductId(), sealedEntity.getMarketPrice());
-                }
-            }
-        }
-
-        return byProductId;
+        return marketPrices;
     }
 
     private void updateDeckMarketPrice(SealedCollectionEntity sealedCollectionEntity, Map<String, Double> marketPrices) {

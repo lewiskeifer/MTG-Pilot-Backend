@@ -16,6 +16,7 @@ import keifer.service.model.PriceKind;
 import lombok.NonNull;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -140,26 +141,26 @@ public class DeckServiceImpl implements DeckService {
 
         DeckEntity deckEntity = fetchDeck(userId, deckId);
 
-        Integer groupId = versionRepository.findTopByName(card.getSet()).getGroupId();
+        Integer groupId = groupIdOf(card.getSet());
         card.setGroupId(groupId);
 
-        Map<String, String> results = tcgService.fetchProductConditionIdAndUrl(card);
-        double marketPrice = tcgService.fetchMarketPrice(results.get("productConditionId"),
-                CardEntity.describe(card.getName(), card.getSet(), card.getCardCondition(), card.getIsFoil()));
+        CardEntity held = heldCard(deckEntity, card);
 
         CardEntity cardEntity = CardEntity.builder()
                 .groupId(groupId)
-                .name(toTitleCase(card.getName()))
+                .name(card.getName())
                 .version(card.getSet())
                 .isFoil(card.getIsFoil())
                 .cardCondition(CardCondition.fromString(card.getCardCondition()))
                 .purchasePrice(card.getPurchasePrice())
                 .quantity(card.getQuantity())
-                .productConditionId(results.get("productConditionId"))
-                .url(results.get("image"))
-                .marketPrice(marketPrice)
                 .deckEntity(deckEntity)
                 .build();
+
+        identify(cardEntity, card, held);
+
+        double marketPrice = tcgService.fetchMarketPrice(cardEntity);
+        cardEntity.setMarketPrice(marketPrice != 0.0 ? marketPrice : heldPrice(cardEntity, held));
 
         // Save new card
         if (card.getId() == null) {
@@ -320,26 +321,9 @@ public class DeckServiceImpl implements DeckService {
         return deckEntity;
     }
 
-    /*
-     * Prices are fetched in parallel because the TCG calls are the slow part, but every entity
-     * read and write below stays on the calling thread. The Hibernate session backing these
-     * entities is not thread safe, and refreshing decks on a parallel stream let two threads
-     * decide independently that today had no snapshot yet, writing duplicate rows.
-     */
     private void updateMarketPrices(List<DeckEntity> deckEntities) {
 
-        Map<String, Double> marketPrices;
-        try {
-            marketPrices = fetchMarketPrices(deckEntities);
-        } catch (RuntimeException e) {
-            /*
-             * Most often TCGplayer refusing our token. Rather than abort and leave a gap in every
-             * deck's history, carry each card's stored price forward so today still gets a
-             * snapshot - flat, but present.
-             */
-            log.error("Could not fetch card prices from TCGplayer; carrying stored prices forward", e);
-            marketPrices = storedMarketPrices(deckEntities);
-        }
+        Map<String, Double> marketPrices = fetchMarketPrices(deckEntities);
 
         // Today's reading for every printing touched, kept so a card can be measured over a
         // window and not just against what it cost
@@ -350,40 +334,109 @@ public class DeckServiceImpl implements DeckService {
         }
     }
 
+    /*
+     * One entry per printing, finish and condition, however many decks hold it. Prices are read a
+     * set at a time, so a set that cannot be read costs its own cards today's price and no others:
+     * those carry their stored price forward, and still get a reading for today - flat, but present.
+     */
     private Map<String, Double> fetchMarketPrices(List<DeckEntity> deckEntities) {
 
-        /*
-         * One entry per printing, against a card that holds it. Still deduplicated - the same
-         * printing sits in several decks and is worth one call - but carrying a name, because a
-         * bare product-condition id in a log line names nothing anyone can go and fix.
-         */
-        Map<String, String> byProductConditionId = new HashMap<>();
+        Map<String, Double> marketPrices = new HashMap<>();
+        int failed = 0;
+
         for (DeckEntity deckEntity : deckEntities) {
             for (CardEntity cardEntity : deckEntity.getCardEntities()) {
-                if (cardEntity.getProductConditionId() != null) {
-                    byProductConditionId.putIfAbsent(cardEntity.getProductConditionId(), cardEntity.describe());
+
+                String id = cardEntity.getProductConditionId();
+
+                if (id == null || marketPrices.containsKey(id)) {
+                    continue;
+                }
+
+                try {
+                    marketPrices.put(id, tcgService.fetchMarketPrice(cardEntity));
+                } catch (TcgServiceException e) {
+                    ++failed;
+                    marketPrices.put(id, cardEntity.getMarketPrice() == null ? 0.0 : cardEntity.getMarketPrice());
                 }
             }
         }
 
-        return byProductConditionId.entrySet().parallelStream()
-                .collect(Collectors.toConcurrentMap(Map.Entry::getKey,
-                        entry -> tcgService.fetchMarketPrice(entry.getKey(), entry.getValue())));
+        long priced = marketPrices.values().stream().filter(price -> price != 0.0).count() - failed;
+        log.info("Priced {} of {} printings; {} could not be read and carry their stored price",
+                priced, marketPrices.size(), failed);
+
+        return marketPrices;
     }
 
-    /** The price already held against each printing, for when TCGplayer cannot be asked. */
-    private Map<String, Double> storedMarketPrices(List<DeckEntity> deckEntities) {
+    /** A set released since the last sync is not on the list yet, so the list is synced before giving up. */
+    private Integer groupIdOf(String setName) {
 
-        Map<String, Double> byProductConditionId = new HashMap<>();
-        for (DeckEntity deckEntity : deckEntities) {
-            for (CardEntity cardEntity : deckEntity.getCardEntities()) {
-                if (cardEntity.getProductConditionId() != null && cardEntity.getMarketPrice() != null) {
-                    byProductConditionId.putIfAbsent(cardEntity.getProductConditionId(), cardEntity.getMarketPrice());
-                }
-            }
+        VersionEntity versionEntity = versionRepository.findTopByName(setName);
+
+        if (versionEntity == null) {
+            tcgService.syncVersions();
+            versionEntity = versionRepository.findTopByName(setName);
         }
 
-        return byProductConditionId;
+        if (versionEntity == null) {
+            throw new TcgServiceException(HttpStatus.BAD_REQUEST, "Failed to find set with name: " + setName);
+        }
+
+        return versionEntity.getGroupId();
+    }
+
+    /** The card being edited, as it stands; null for a new one. */
+    private CardEntity heldCard(DeckEntity deckEntity, Card card) {
+        return card.getId() == null ? null : deckEntity.getCardEntities().stream()
+                .filter(cardEntity -> card.getId().equals(cardEntity.getId()))
+                .findFirst()
+                .orElse(null);
+    }
+
+    /*
+     * Settles which product a card is. Editing a quantity must not look the card up afresh: names
+     * are not unique within a set, so that could land on another printing, and it would trade the
+     * id the card's price history is filed under for a new one.
+     */
+    private void identify(CardEntity cardEntity, Card card, CardEntity held) {
+
+        if (held != null
+                && cardEntity.getName().equalsIgnoreCase(held.getName())
+                && cardEntity.getGroupId().equals(held.getGroupId())
+                && Objects.equals(cardEntity.getIsFoil(), held.getIsFoil())
+                && cardEntity.getCardCondition() == held.getCardCondition()) {
+
+            cardEntity.setName(held.getName());
+            cardEntity.setUrl(held.getUrl());
+            cardEntity.setProductConditionId(held.getProductConditionId());
+            return;
+        }
+
+        Map<String, String> results = tcgService.fetchProductConditionIdAndUrl(card);
+
+        cardEntity.setName(results.getOrDefault("name", toTitleCase(card.getName())));
+        cardEntity.setUrl(results.get("image"));
+
+        // Another copy may already have a price history, under an id of TCGplayer's own
+        CardEntity twin = twinOf(cardEntity);
+        cardEntity.setProductConditionId(twin != null && twin.getProductConditionId() != null
+                ? twin.getProductConditionId() : results.get("productConditionId"));
+    }
+
+    private CardEntity twinOf(CardEntity cardEntity) {
+        return cardRepository.findTopByUrlAndCardConditionAndIsFoilOrderByIdAsc(
+                cardEntity.getUrl(), cardEntity.getCardCondition(), cardEntity.getIsFoil());
+    }
+
+    /** What to show for a card with no price published: the last known one for the same thing, or zero. */
+    private double heldPrice(CardEntity cardEntity, CardEntity held) {
+
+        CardEntity same = held != null
+                && Objects.equals(held.getProductConditionId(), cardEntity.getProductConditionId())
+                ? held : twinOf(cardEntity);
+
+        return same == null || same.getMarketPrice() == null ? 0.0 : same.getMarketPrice();
     }
 
     private void updateDeckMarketPrice(DeckEntity deckEntity, Map<String, Double> marketPrices) {
