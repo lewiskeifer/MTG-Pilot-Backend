@@ -172,3 +172,7 @@ src/main/java/keifer/
 │   └── *Repository.java
 └── service/            # Business logic + TCGCSV integration
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
